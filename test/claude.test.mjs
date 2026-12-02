@@ -37,6 +37,10 @@ describe('turns', () => {
     assert.deepEqual(kinds(replay(prompt(1), say(2), duration(3))), ['turn-start', 'turn-end', 'turn-end'])
     assert.deepEqual(kinds(replay({ ...base(1, 'user'), message: { role: 'user', content: [{ type: 'text', text: 'hello' }] } })), ['turn-start'])
   })
+  test('an authentication failure ends the turn and allows a later retry', () => {
+    const failure = { ...assistant(2, [], 'stop_sequence'), isApiErrorMessage: true, error: 'authentication_failed' }
+    assert.deepEqual(kinds(replay(prompt(1), failure, prompt(3))), ['turn-start', 'turn-end', 'turn-start'])
+  })
   test('an interruption says so, in either wording', () => {
     for (const text of ['[Request interrupted by user]', '[Request interrupted by user for tool use]']) {
       assert.deepEqual(kinds(replay({ ...base(1, 'user'), message: { role: 'user', content: [{ type: 'text', text }] } })), ['interrupted'])
