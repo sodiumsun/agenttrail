@@ -84,6 +84,7 @@ export function claudeEffects(row, meta, cursor, rel) {
   if (row.type === 'system') return row.subtype === 'turn_duration' ? endTurn('turn-end', at, cursor) : []
   const content = row.message?.content
   if (row.type === 'assistant') {
+    if (row.isApiErrorMessage === true && row.error === 'authentication_failed') return endTurn('turn-end', at, cursor)
     const calls = Array.isArray(content) ? content.filter(b => b?.type === 'tool_use' && b.id) : []
     const effects = calls.flatMap(b => startCall(b, row, at, cursor, rel))
     return row.message?.stop_reason === 'end_turn' ? [...effects, ...endTurn('turn-end', at, cursor)] : effects
