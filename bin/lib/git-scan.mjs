@@ -11,7 +11,7 @@ const DAY = 86400e3
 
 function git(cwd, args, timeout = 30000) {
   return execFileSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', ...args], {
-    cwd, encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, timeout,
+    cwd, encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, timeout, windowsHide: true,
     stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
   })
 }
