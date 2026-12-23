@@ -626,7 +626,7 @@ describe('a real Map with no plan', () => {
     const prefix = HARDEN.join(' ')
     for (const call of calls) {
       assert.ok(call.startsWith(`${prefix} `), call)
-      const rest = call.slice(prefix.length + 1)
+      const rest = call.slice(prefix.length + 1).replace(/^(?:-c filter\.\S+ )+(?=status )/, '') // a machine's own git-lfs config adds these
       assert.match(rest, /^(rev-parse|for-each-ref|worktree list|log|symbolic-ref|status|ls-files|config)( |$)/, call)
       if (rest.startsWith('log')) {
         assert.match(rest, /(^| )--no-show-signature( |$)/, call) // no signature verification on an untrusted repo

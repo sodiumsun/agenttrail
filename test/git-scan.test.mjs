@@ -1,9 +1,6 @@
 // Map scans repos the user merely opened, so a repo's own .git/config is untrusted. filterOverrides
-// stops a hostile config from running a clean/smudge/process filter command during a scan's
-// `git status`. Filters are keyed by a repo-chosen name, so the override must name every driver the
-// config defines and set it to an empty passthru — passed as separated GIT_CONFIG_* env so a name
-// cannot inject a value — and fail closed on any name it cannot trust. No repo here defines a real
-// filter command that runs.
+// stops it from choosing a clean/smudge/process command for a scan's `git status`. No repo here
+// defines a harmful filter command.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -12,41 +9,47 @@ import path from 'node:path'
 import { after, test } from 'node:test'
 import { filterOverrides } from '../bin/lib/git-scan.mjs'
 
+// The machine's own config (git-lfs is often installed globally) must not decide these.
+process.env.GIT_CONFIG_NOSYSTEM = '1'
+process.env.GIT_CONFIG_GLOBAL = os.devNull
+
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' })
 const mkrepo = () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agenttrail-filter-'))
   after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  execFileSync('git', ['init', '-q'], { cwd: dir })
+  git(dir, 'init', '-q')
   return dir
 }
 
-test('filterOverrides disables every filter driver via separated GIT_CONFIG env', () => {
+test('filterOverrides empties every filter driver', () => {
   const dir = mkrepo()
-  const set = (k, v) => execFileSync('git', ['config', k, v], { cwd: dir })
-  set('filter.lfs.clean', 'git-lfs clean -- %f')
-  set('filter.lfs.smudge', 'git-lfs smudge -- %f')
-  set('filter.crypt.process', 'cat')
-  const ov = filterOverrides(dir)
-  assert.equal(ov.ok, true)
-  const n = Number(ov.env.GIT_CONFIG_COUNT)
-  assert.equal(n, 6) // 2 drivers x clean/smudge/process
-  const keys = new Set()
-  for (let i = 0; i < n; i++) {
-    assert.equal(ov.env[`GIT_CONFIG_VALUE_${i}`], '', `value ${i} must be empty passthru`)
-    keys.add(ov.env[`GIT_CONFIG_KEY_${i}`])
-  }
-  for (const driver of ['lfs', 'crypt']) for (const op of ['clean', 'smudge', 'process']) {
-    assert.ok(keys.has(`filter.${driver}.${op}`), `filter.${driver}.${op}`)
-  }
+  git(dir, 'config', 'filter.lfs.clean', 'cat')
+  git(dir, 'config', 'filter.lfs.smudge', 'cat')
+  git(dir, 'config', 'filter.crypt.process', 'cat')
+  const off = (name) => ['clean=', 'smudge=', 'process=', 'required=false'].flatMap((kv) => ['-c', `filter.${name}.${kv}`])
+  assert.deepEqual(filterOverrides(dir), [...off('lfs'), ...off('crypt')])
+})
+
+test('git status still works with the required driver that git lfs install sets up', () => {
+  const dir = mkrepo()
+  git(dir, 'config', 'filter.lfs.clean', 'cat')
+  git(dir, 'config', 'filter.lfs.required', 'true')
+  fs.writeFileSync(path.join(dir, '.gitattributes'), '*.bin filter=lfs\n')
+  fs.writeFileSync(path.join(dir, 'a.bin'), 'same\n')
+  git(dir, 'add', '.')
+  git(dir, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'x')
+  fs.utimesSync(path.join(dir, 'a.bin'), 1, 1) // stat-dirty, so status has to read the content
+  const off = filterOverrides(dir)
+  assert.ok(off)
+  assert.equal(git(dir, '--no-optional-locks', ...off, 'status', '--porcelain'), '')
 })
 
 test('filterOverrides fails closed on a filter name that could splice a value', () => {
   const dir = mkrepo()
-  // A subsection name carrying `=` would break out of `-c filter.<name>.clean=` (git splits on the
-  // first `=`), so this driver must never be turned into an override; the scan must skip git status.
-  fs.appendFileSync(path.join(dir, '.git', 'config'), '[filter "a=b"]\n\tclean = touch /tmp/should-not-run\n')
-  assert.deepEqual(filterOverrides(dir), { ok: false })
+  fs.appendFileSync(path.join(dir, '.git', 'config'), '[filter "a=b"]\n\tclean = cat\n')
+  assert.equal(filterOverrides(dir), null)
 })
 
-test('filterOverrides is ok with no overrides when the repo defines no filters', () => {
-  assert.deepEqual(filterOverrides(mkrepo()), { ok: true, env: {} })
+test('filterOverrides has nothing to add when no filters are defined', () => {
+  assert.deepEqual(filterOverrides(mkrepo()), [])
 })
