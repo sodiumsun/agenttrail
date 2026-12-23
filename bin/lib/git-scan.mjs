@@ -8,17 +8,75 @@ import { ENOUGH_COMMITS, LOG_FORMAT, MAX_COMMITS, MAX_SHAPE, WINDOWS, parseLog, 
 
 const MAX_IGNORED = 20000
 const DAY = 86400e3
+// A worktree's HEAD comes from untrusted `git worktree list` output and is fed to `git log` as a
+// revision. Only a real object name may pass; anything else (e.g. a crafted `--output=…`) is an
+// argument-injection / arbitrary-file-write vector and is dropped. sha1 or sha256.
+const HEX = /^[0-9a-f]{40}([0-9a-f]{24})?$/
 
+// Map scans repos the user merely opened, so a repo's own .git/config is untrusted. Each key
+// below is a git-config variable whose value git runs as a command; a hostile config must not be
+// able to pick them during a scan. A command-line -c wins over the repo's config, so empty/off
+// here neutralizes whatever the repo set. core.fsmonitor stays as the pre-existing guard.
+// gpg.<format>.program + log.showSignature are covered too: an untrusted repo can turn signature
+// verification on (log.showSignature=true) and point the signer at a command, even though no
+// command here passes --show-signature itself.
+export const HARDEN = [
+  '--no-optional-locks',
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'core.sshCommand=',
+  '-c', 'core.gitProxy=',
+  '-c', 'core.askPass=',
+  '-c', 'core.editor=false',
+  '-c', 'core.pager=cat',
+  '-c', 'core.alternateRefsCommand=',
+  '-c', 'log.showSignature=false',
+  '-c', 'gpg.program=false',
+  '-c', 'gpg.x509.program=false',
+  '-c', 'gpg.ssh.program=false',
+  '-c', 'gpg.openpgp.program=false',
+  '-c', 'diff.external=',
+  '-c', 'uploadpack.packObjectsHook=',
+  '-c', 'core.quotePath=false',
+]
 function git(cwd, args, timeout = 30000) {
-  return execFileSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', ...args], {
+  return execFileSync('git', [...HARDEN, ...args], {
     cwd, encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, timeout,
-    stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    // A scan must never touch the network. GIT_NO_LAZY_FETCH stops a partial clone from fetching a
+    // missing object mid-scan, and GIT_ALLOW_PROTOCOL='' forbids every transport, overriding the
+    // repo's own protocol.*.allow — closing ext:: and friends even on git builds without the former.
+    stdio: ['ignore', 'pipe', 'ignore'],
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' },
   })
 }
 const attempt = (fn, fallback = null) => { try { return fn() } catch { return fallback } }
 
+// Clean/smudge/process filters are keyed by a name the repo chooses, so no single flag disables
+// them. Returns the -c options that empty every driver, or null when that cannot be done safely;
+// the caller must then not read the working tree (fail closed). git splits `-c key=value` on the
+// first `=`, so a name carrying one could smuggle in a value: only plain-token names may pass.
+// -c rather than GIT_CONFIG_* env, which git before 2.31 silently ignores. `required` goes off
+// too, because git dies when a required driver has no command, and `git lfs install` sets it.
+const SAFE_FILTER_NAME = /^[A-Za-z0-9._-]+$/
+export function filterOverrides(repo) {
+  let text
+  try {
+    text = git(repo, ['config', '-z', '--get-regexp', '^filter\\.'])
+  } catch (e) {
+    return e?.status === 1 ? [] : null // exit 1 = no filter config; anything else is a failed read
+  }
+  const names = new Set()
+  for (const rec of text.split('\0')) {
+    const m = rec.split('\n', 1)[0].match(/^filter\.(.*)\.(?:clean|smudge|process)$/s)
+    if (!m) continue // not a command, e.g. filter.lfs.required
+    if (!SAFE_FILTER_NAME.test(m[1])) return null
+    names.add(m[1])
+  }
+  return [...names].flatMap((n) => ['clean=', 'smudge=', 'process=', 'required=false'].flatMap((kv) => ['-c', `filter.${n}.${kv}`]))
+}
+
 function history(repo, detached, prefix, now) {
-  const log = (extra) => parseLog(git(repo, ['log', '--branches', '--remotes', ...detached, `--max-count=${MAX_COMMITS}`, `--format=${LOG_FORMAT}`, '--name-only', '--no-renames', ...extra]), prefix)
+  const log = (extra) => parseLog(git(repo, ['log', '--no-show-signature', '--branches', '--remotes', `--max-count=${MAX_COMMITS}`, `--format=${LOG_FORMAT}`, '--name-only', '--no-renames', ...extra, '--end-of-options', ...detached]), prefix)
   for (const days of WINDOWS) {
     const commits = log([`--since=${Math.floor((now - days * DAY) / 1000)}`])
     if (commits.filter((c) => c.parents.length < 2).length >= ENOUGH_COMMITS) return { commits, days }
@@ -38,21 +96,24 @@ function scan({ repo, live, keep, print, ignoredDue }) {
   if (!refs.length) return { git: true, empty: true, print: seen, ignored }
   const now = Date.now()
   const branchTips = new Set(refs.map((r) => r.sha))
-  const detached = [...new Set(worktrees.filter((w) => !w.branch && w.head && !branchTips.has(w.head)).map((w) => w.head))]
+  const detached = [...new Set(worktrees.filter((w) => !w.branch && w.head && HEX.test(w.head) && !branchTips.has(w.head)).map((w) => w.head))]
   const { commits, days } = history(repo, detached, prefix, now)
   const originHead = attempt(() => git(repo, ['symbolic-ref', '-q', 'refs/remotes/origin/HEAD']).trim())
   // Under a subfolder a branch is only the commits that reached it, so the window is all to go on.
-  const shape = prefix ? null : attempt(() => parseLog(git(repo, ['log', '--branches', '--remotes', ...detached, `--max-count=${MAX_SHAPE}`, `--format=${LOG_FORMAT}`])))
+  const shape = prefix ? null : attempt(() => parseLog(git(repo, ['log', '--no-show-signature', '--branches', '--remotes', `--max-count=${MAX_SHAPE}`, `--format=${LOG_FORMAT}`, '--end-of-options', ...detached])))
   const seenHistory = readHistory({ refs, worktrees, commits, shape, originHead, live, keep, days })
   // Only for the handful on cards: a walk of every worktree is what this must never do.
   for (const s of seenHistory.streams) {
-    if (s.worktree) s.dirty = attempt(() => git(s.worktree, ['status', '--porcelain', '--ignore-submodules=all'], 5000).split('\n').filter(Boolean).length)
-    if (!s.commits && s.head) {
-      const [ct, subject] = attempt(() => git(repo, ['log', '-1', '--format=%ct%x00%s', s.head]).trim().split('\0'), [])
+    if (s.worktree) {
+      const filtersOff = filterOverrides(s.worktree) // skip the working-tree read entirely when a filter can't be safely disabled
+      if (filtersOff) s.dirty = attempt(() => git(s.worktree, [...filtersOff, 'status', '--porcelain', '--ignore-submodules=all'], 5000).split('\n').filter(Boolean).length)
+    }
+    if (!s.commits && s.head && HEX.test(s.head)) {
+      const [ct, subject] = attempt(() => git(repo, ['log', '--no-show-signature', '-1', '--format=%ct%x00%s', '--end-of-options', s.head]).trim().split('\0'), [])
       if (subject !== undefined) s.last = { s: subject, at: Number(ct) * 1000 }
     }
   }
   return { git: true, print: seen, ignored, ...seenHistory }
 }
 
-parentPort.postMessage(attempt(() => scan(workerData), { failed: true }))
+if (parentPort) parentPort.postMessage(attempt(() => scan(workerData), { failed: true }))

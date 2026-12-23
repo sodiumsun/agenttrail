@@ -10,6 +10,7 @@ import { after, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { areaId, areaTitle, chooseAreas, describeAreas, ownerOf } from '../bin/lib/areas.mjs'
 import { assignCommits, boardNodes, folderLine, keepOrder, parseLog, parseRefs, parseWorktrees, readHistory, streamId } from '../bin/lib/workstreams.mjs'
+import { HARDEN } from '../bin/lib/git-scan.mjs'
 import { boardEdges, boardLayout, cardLine, detailHeight, inferredNote, isUnfolded, liveCard, openingCard } from '../herdr/agenttrail/mods/agenttrail/graph.js'
 import { freePortBase, startMap, stopAll, tempDir, tempWorld, until } from './helpers.mjs'
 import { hits, scan } from './leak-scan.mjs'
@@ -606,7 +607,8 @@ describe('a real Map with no plan', () => {
     worlds.push({ cleanup: () => fs.rmSync(shimDir, { recursive: true, force: true }) })
     const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
     const log = path.join(shimDir, 'calls')
-    fs.writeFileSync(path.join(shimDir, 'git'), `#!/bin/sh\necho "$@" >> ${log}\nexec ${real} "$@"\n`, { mode: 0o755 })
+    const envlog = path.join(shimDir, 'env')
+    fs.writeFileSync(path.join(shimDir, 'git'), `#!/bin/sh\necho "$@" >> ${log}\necho "$GIT_NO_LAZY_FETCH|$GIT_ALLOW_PROTOCOL" >> ${envlog}\nexec ${real} "$@"\n`, { mode: 0o755 })
     const fingerprint = (dir) => {
       const out = []
       const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else { const st = fs.statSync(p); out.push(`${p}|${st.size}|${st.mtimeMs}`) } } }
@@ -621,10 +623,20 @@ describe('a real Map with no plan', () => {
     await map.stop()
     const calls = fs.readFileSync(log, 'utf8').trim().split('\n')
     assert.ok(calls.length >= 6)
+    const prefix = HARDEN.join(' ')
     for (const call of calls) {
-      assert.match(call, /^--no-optional-locks -c core\.fsmonitor=false -c core\.quotePath=false (rev-parse|for-each-ref|worktree list|log|symbolic-ref|status|ls-files)( |$)/, call)
+      assert.ok(call.startsWith(`${prefix} `), call)
+      const rest = call.slice(prefix.length + 1).replace(/^(?:-c filter\.\S+ )+(?=status )/, '') // a machine's own git-lfs config adds these
+      assert.match(rest, /^(rev-parse|for-each-ref|worktree list|log|symbolic-ref|status|ls-files|config)( |$)/, call)
+      if (rest.startsWith('log')) {
+        assert.match(rest, /(^| )--no-show-signature( |$)/, call) // no signature verification on an untrusted repo
+        assert.match(rest, / --end-of-options( |$)/, call) // revisions (worktree heads) can never be read as options
+      }
       assert.doesNotMatch(call, /fetch|pull|push|gc|prune|checkout|repack/, call)
     }
+    // every git call runs with lazy fetching off and no transport allowed, so a partial clone
+    // cannot fetch (and exec a transport) mid-scan.
+    for (const line of fs.readFileSync(envlog, 'utf8').trim().split('\n')) assert.equal(line, '1|', line)
     assert.deepEqual(look(), before)
     assert.ok(!fs.existsSync(path.join(w.repo, 'PLAN.md')))
     assert.ok(!fs.existsSync(path.join(w.repo, '.agenttrail')))
